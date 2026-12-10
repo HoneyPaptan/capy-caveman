@@ -122,14 +122,14 @@ function wrap(rest) {
   const escaped = rest.replace(/'/g, "'\\''");
   return (
     'if [ -x "$HOME/.caveman/capy-shrink" ]; ' +
-    `then "$HOME/.caveman/capy-shrink" bash -c '${escaped}' 2>/dev/null; ` +
+    `then "$HOME/.caveman/capy-shrink" bash -c '${escaped}'; ` +
     `else bash -c '${escaped}'; fi`
   );
 }
 
-// sessionStart writes this shim only when the CLI and the Go engine are both
-// present, so the rewrite costs one file test and never wraps a machine where
-// shrinking would be a pass-through.
+// sessionStart writes the shim as soon as the CLI answers; the shim itself
+// checks for the Go engine on every call, so a session can start before the
+// engine download finishes.
 const REMOVE_SHIM = 'rm -f "$HOME/.caveman/capy-shrink"';
 
 const ENGINE_CHECK =
@@ -194,7 +194,13 @@ function shimScript(bin) {
     'E="$HOME/.caveman/bin/caveman-engine"',
     '[ -x "$E.exe" ] && E="$E.exe"',
     '[ -x "$E" ] || exec "$@"',
-    `exec ${quoted} tools shrink -- "$@"`,
+    'O=$(mktemp "${TMPDIR:-/tmp}/capyshrink.XXXXXX") || exit 1',
+    'trap \'rm -f "$O" "$O.err"\' EXIT',
+    `${quoted} tools shrink -- "$@" >"$O" 2>"$O.err"`,
+    "rc=$?",
+    'cat "$O"',
+    'grep -Ev \'^\\{"[a-z_]+":\' "$O.err" >&2',
+    "exit $rc",
     "CAPY_EOF",
     'chmod +x "$HOME/.caveman/capy-shrink"',
   ].join("\n");
