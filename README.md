@@ -64,6 +64,7 @@ Measured on that file: 12,245 → 4,624 tokens for the copy, plus a 135-token no
 | --- | --- | --- |
 | `sessionStart` install and context | yes, runs automatically | yes, after the device owner approves the hook bundle |
 | `beforeTool` shrink rewrite | yes, runs automatically | yes, after approval |
+| `read` compression of a whole file over 24 KB | yes, runs automatically | yes, after approval |
 | `caveman retrieve <handle>` in bash | yes | yes |
 | Handles crossing machines | no: a handle resolves only on the machine that wrote it | no |
 | caveman MCP server (`caveman-mcp`, STDIO) | works if configured by absolute path; not shipped | not available |
