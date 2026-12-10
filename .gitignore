@@ -1,3 +1,6 @@
 node_modules/
 .capy-managed.json
 test/fixtures/big.log
+
+# stray literal-path scratch from local hook runs
+\$HOME/
