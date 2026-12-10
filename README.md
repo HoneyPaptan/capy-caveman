@@ -8,7 +8,7 @@ Capy routes model calls through its own servers, so caveman's proxy (the "Read l
 
 | Path | Role |
 | --- | --- |
-| `hooks.js` | A `sessionStart` hook that makes sure the pinned caveman CLI exists on the machine and injects the voice and recovery rules, plus a `beforeTool` hook on `bash` that rewrites large-output commands to run through `caveman tools shrink`. |
+| `hooks.js` | A `sessionStart` hook that installs the pinned caveman CLI and its Go engine when they are missing, writes the `capy-shrink` shim once both work, and injects the voice and recovery rules; plus a `beforeTool` hook on `bash` that rewrites large-output commands to run through that shim. |
 | `skills/ultracave/SKILL.md` | The ultracave voice, always on. |
 | `skills/read-less/SKILL.md` | The fallback rule: compressed output is a summary, not the source of truth. |
 | `test/` | A local harness that stands in for `capy-plugin check` and `capy-plugin dry-run`, the rewrite cases, and the measurement script. |
@@ -24,10 +24,10 @@ npm test
 with
 
 ```bash
-if command -v caveman >/dev/null 2>&1; then caveman tools shrink -- bash -c 'npm test' 2>/dev/null; else bash -c 'npm test'; fi
+if [ -x "$HOME/.caveman/capy-shrink" ]; then "$HOME/.caveman/capy-shrink" bash -c 'npm test' 2>/dev/null; else bash -c 'npm test'; fi
 ```
 
-The nested `bash -c` keeps the original shell semantics for the command itself, and the `if` keeps the original command as the fallback when caveman is missing. `caveman tools shrink` stores the exact original bytes in the local CCR store and prints the compressed text, a footer and a `ccr_...` handle. The wrapped command's exit code is the tool's exit code, and its stderr is folded into the compressed text.
+`capy-shrink` is a two-line shell shim that `sessionStart` writes only when the caveman CLI and its Go engine are both present, and it execs `<cli> tools shrink -- "$@"`. So the rewrite costs one file test, and a machine without a working caveman runs the original command. The nested `bash -c` keeps the original shell semantics for the command itself. `caveman tools shrink` stores the exact original bytes in the local CCR store and prints the compressed text, a footer and a `ccr_...` handle. The wrapped command's exit code is the tool's exit code, and its stderr is folded into the compressed text.
 
 Wrapped families, kept because measured shrinking pays for the wrapper text:
 
@@ -58,7 +58,7 @@ The MCP server is deliberately not included. Capy runs STDIO MCP servers on clou
 
 Nothing is enabled organization-wide by this repository; adding it is a per-organization decision.
 
-The plugin finds caveman through `PATH` first and then `$HOME/.caveman/cli/node_modules/.bin/caveman`. When neither exists, `sessionStart` installs the pinned CLI with `npm install --prefix $HOME/.caveman/cli @caveman-ai/cli@5.1.0` inside its time budget, and fails open: if the install does not finish, the session continues uncompressed and says so.
+The plugin finds caveman through `PATH` first and then `$HOME/.caveman/cli/node_modules/.bin/caveman`. When neither exists, `sessionStart` installs the pinned CLI with `npm install --prefix $HOME/.caveman/cli @caveman-ai/cli@5.1.0`. The npm package holds only the JavaScript CLI: shrinking needs the Go engine, which `caveman setup --install` downloads into `~/.caveman/bin`, so the hook runs that too when the engine is missing, then re-checks. Only when the CLI answers and `~/.caveman/bin/caveman-engine` exists does it write the `capy-shrink` shim. Everything fails open inside the 55-second session budget: no CLI, no engine, or no shim means the session continues uncompressed and the injected context says which.
 
 On Windows the install prefix uses `%USERPROFILE%` because npm does not accept an MSYS path; if caveman is already installed there (the usual case), nothing is installed.
 
@@ -74,15 +74,15 @@ Measured on the caveman repository (2,076 commits) with caveman 5.1.0 on Windows
 
 | command | raw tokens | model tokens | saved | wrapper text | saved $, first read |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `cat` of the full `go test ./...` log (106 lines, real suite output) | 3,323 | 2,577 | 746 (22.45%) | +46 | $0.000224 |
-| `go test ./engine/trim2/ -count=1 -v` | 2,368 | 2,338 | 30 (1.27%) | +52 | $0.000009 |
-| `cat pnpm-lock.yaml` | 61,555 | 60,547 | 1,008 (1.64%) | +43 | $0.000302 |
+| `cat` of the full `go test ./...` log (106 lines, real suite output) | 3,323 | 2,577 | 746 (22.45%) | +54 | $0.000224 |
+| `go test ./engine/trim2/ -count=1 -v` | 2,368 | 2,337 | 31 (1.31%) | +60 | $0.000009 |
+| `cat pnpm-lock.yaml` | 61,555 | 60,547 | 1,008 (1.64%) | +51 | $0.000302 |
 | `git log --stat -n 60` (not wrapped) | 26,025 | 26,025 | 0 | 0 | $0.000000 |
 | `git log -p -n 3` (not wrapped) | 223,791 | 223,791 | 0 | 0 | $0.000000 |
 
-Wrapped commands only: 67,246 → 65,462 tokens, 2.65% saved, $0.000535 at the first uncached read on `deepseek/deepseek-v4.1-flash-1017` ($0.30/M uncached, $0.006/M cached; prices from Capy's models table). Over ten later cached turns the same saving is $0.000107. At Claude Opus 5.5 prices ($4.00/M uncached, $0.20/M cached) the same three commands save $0.00714 at the first read.
+Wrapped commands only: 67,246 → 65,461 tokens, 2.65% saved, $0.000535 at the first uncached read on `deepseek/deepseek-v4.1-flash-1017` ($0.30/M uncached, $0.006/M cached; prices from Capy's models table). Over ten later cached turns the same saving is $0.000107. At Claude Opus 5.5 prices ($4.00/M uncached, $0.20/M cached) the same three commands save $0.00714 at the first read.
 
-A handle round trip was verified byte-exact: the shrunk output's `ccr_9b4b...` handle returned all 21,210 bytes of the original `cat` output, identical to the raw command.
+A handle round trip was verified byte-exact on both operating systems: the shrunk output's `ccr_45ae14226edbc78e532a3709092b20b6` handle returned all 21,210 bytes of the original `cat` output, identical to the raw command, on Windows Git Bash and on a Linux cloud machine.
 
 What these numbers mean, plainly:
 
@@ -98,7 +98,7 @@ What these numbers mean, plainly:
 - No `afterTool` output rewriting: Capy hooks can add context after a tool but cannot replace its output, and an outline generated after a large `read` arrives too late to save the read. This plugin ships no `afterTool` hook rather than faking one.
 - Shrinking is a tool-output operation on one machine. Handles do not cross machines, cloud to device or the reverse.
 - An 8 MiB capture limit applies to the wrapped command output; beyond it caveman returns the original or refuses, per its own policy.
-- If caveman fails after the shell found it, the wrapped command's output can be lost. The hook cannot tell a caveman failure from a command failure without changing exit-code semantics, so the trade is documented here rather than hidden.
+- If caveman fails after the shell found it, the wrapped command's output can be lost. The hook cannot tell a caveman failure from a command failure without changing exit-code semantics, so the trade is documented here rather than hidden. For the same reason the wrapper sends caveman's own stderr to `/dev/null`: a caveman warning never reaches the transcript, and `sessionStart`'s probe is what reports whether the engine is there.
 
 ## Develop
 

@@ -121,11 +121,19 @@ export function rewrite(command, env = process.env.CAVEMAN_CAPY) {
 function wrap(rest) {
   const escaped = rest.replace(/'/g, "'\\''");
   return (
-    "if command -v caveman >/dev/null 2>&1; " +
-    `then caveman tools shrink -- bash -c '${escaped}' 2>/dev/null; ` +
+    'if [ -x "$HOME/.caveman/capy-shrink" ]; ' +
+    `then "$HOME/.caveman/capy-shrink" bash -c '${escaped}' 2>/dev/null; ` +
     `else bash -c '${escaped}'; fi`
   );
 }
+
+// sessionStart writes this shim only when the CLI and the Go engine are both
+// present, so the rewrite costs one file test and never wraps a machine where
+// shrinking would be a pass-through.
+const REMOVE_SHIM = 'rm -f "$HOME/.caveman/capy-shrink"';
+
+const ENGINE_CHECK =
+  'if [ -x "$HOME/.caveman/bin/caveman-engine" ] || [ -x "$HOME/.caveman/bin/caveman-engine.exe" ]; then echo yes; else echo no; fi';
 
 const STATE_CHECK = [
   'bin="$(command -v caveman 2>/dev/null || true)"',
@@ -153,6 +161,23 @@ const CONTEXT_MISSING = [
   "caveman is not installed on this machine, so bash output is not being compressed here. Continue normally.",
   "Voice: ultracave (skills/ultracave).",
 ].join("\n");
+
+const CONTEXT_NO_ENGINE = [
+  "caveman's CLI is on this machine but its compression engine is not, so bash output is not being compressed here. `caveman setup --install` downloads it.",
+  "Voice: ultracave (skills/ultracave).",
+].join("\n");
+
+function shimScript(bin) {
+  const quoted = `'${bin.replace(/'/g, "'\\''")}'`;
+  return [
+    'mkdir -p "$HOME/.caveman"',
+    'cat > "$HOME/.caveman/capy-shrink" <<\'CAPY_EOF\'',
+    "#!/bin/sh",
+    `exec ${quoted} tools shrink -- "$@"`,
+    "CAPY_EOF",
+    'chmod +x "$HOME/.caveman/capy-shrink"',
+  ].join("\n");
+}
 
 async function resolve(ctx) {
   try {
@@ -184,19 +209,52 @@ async function install(ctx) {
   return resolve(ctx);
 }
 
+async function engineReady(ctx) {
+  try {
+    const res = await ctx.exec("bash", ["-c", ENGINE_CHECK], { timeoutMs: 8000 });
+    return (res.stdout || "").trim() === "yes";
+  } catch {
+    return false;
+  }
+}
+
+async function dropShim(ctx) {
+  try {
+    await ctx.exec("bash", ["-c", REMOVE_SHIM], { timeoutMs: 8000 });
+  } catch {}
+}
+
 export default definePlugin({
   name: "caveman",
   hooks: {
     sessionStart: [
       {
         id: "caveman-ready",
-        description: "Ensure the pinned caveman CLI is on this machine and inject the voice and recovery rules",
+        description:
+          "Install the pinned caveman CLI and engine when missing, point the shrink shim at it, and inject the voice and recovery rules",
         timeoutSeconds: 55,
         async run(event, ctx) {
           try {
             let found = await resolve(ctx);
             if (!found) found = await install(ctx);
-            if (!found) return { context: CONTEXT_MISSING };
+            if (!found) {
+              await dropShim(ctx);
+              return { context: CONTEXT_MISSING };
+            }
+            let engine = await engineReady(ctx);
+            if (!engine) {
+              await ctx.exec("bash", ["-c", `"${found.bin}" setup --install`], { timeoutMs: 38000 });
+              engine = await engineReady(ctx);
+            }
+            if (!engine) {
+              await dropShim(ctx);
+              return { context: CONTEXT_NO_ENGINE };
+            }
+            const shim = await ctx.exec("bash", ["-c", shimScript(found.bin)], { timeoutMs: 8000 });
+            if (shim.exitCode !== 0) {
+              await dropShim(ctx);
+              return { context: CONTEXT_NO_ENGINE };
+            }
             const note = found.version === "5.1.0" ? "" : `\nVersion on this machine is ${found.version}, not the pinned 5.1.0.`;
             return { context: `${CONTEXT_OK}${note}` };
           } catch {
