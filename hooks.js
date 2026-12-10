@@ -167,12 +167,33 @@ const CONTEXT_NO_ENGINE = [
   "Voice: ultracave (skills/ultracave).",
 ].join("\n");
 
+const CONTEXT_DOWNLOADING = [
+  "caveman is installed on this machine; its compression engine is downloading in the background and shrinking starts as soon as it lands.",
+  "Compressed output is a summary, not the source of truth. If a line you need is missing, folded, or contradicts what you expected, fetch the original before acting: `caveman retrieve <handle>` for that block, or re-read the file or rerun the command with a narrower range.",
+  "Voice: ultracave (skills/ultracave). Recovery rules: skills/read-less.",
+].join("\n");
+
+function quoteShell(value) {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+function backgroundInstall(bin) {
+  const inner = quoteShell(`${quoteShell(bin)} setup --install`);
+  return (
+    `if command -v setsid >/dev/null 2>&1; then setsid sh -c ${inner} >/dev/null 2>&1 & ` +
+    `else nohup sh -c ${inner} >/dev/null 2>&1 & fi`
+  );
+}
+
 function shimScript(bin) {
   const quoted = `'${bin.replace(/'/g, "'\\''")}'`;
   return [
     'mkdir -p "$HOME/.caveman"',
     'cat > "$HOME/.caveman/capy-shrink" <<\'CAPY_EOF\'',
     "#!/bin/sh",
+    'E="$HOME/.caveman/bin/caveman-engine"',
+    '[ -x "$E.exe" ] && E="$E.exe"',
+    '[ -x "$E" ] || exec "$@"',
     `exec ${quoted} tools shrink -- "$@"`,
     "CAPY_EOF",
     'chmod +x "$HOME/.caveman/capy-shrink"',
@@ -241,19 +262,15 @@ export default definePlugin({
               await dropShim(ctx);
               return { context: CONTEXT_MISSING };
             }
-            let engine = await engineReady(ctx);
-            if (!engine) {
-              await ctx.exec("bash", ["-c", `"${found.bin}" setup --install`], { timeoutMs: 38000 });
-              engine = await engineReady(ctx);
-            }
-            if (!engine) {
-              await dropShim(ctx);
-              return { context: CONTEXT_NO_ENGINE };
-            }
+            const engine = await engineReady(ctx);
             const shim = await ctx.exec("bash", ["-c", shimScript(found.bin)], { timeoutMs: 8000 });
             if (shim.exitCode !== 0) {
               await dropShim(ctx);
-              return { context: CONTEXT_NO_ENGINE };
+              return { context: engine ? CONTEXT_NO_ENGINE : CONTEXT_MISSING };
+            }
+            if (!engine) {
+              await ctx.exec("bash", ["-c", backgroundInstall(found.bin)], { timeoutMs: 5000 });
+              return { context: CONTEXT_DOWNLOADING };
             }
             const note = found.version === "5.1.0" ? "" : `\nVersion on this machine is ${found.version}, not the pinned 5.1.0.`;
             return { context: `${CONTEXT_OK}${note}` };
