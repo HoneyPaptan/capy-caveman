@@ -1,0 +1,10 @@
+{
+  "name": "capy-caveman",
+  "private": true,
+  "type": "module",
+  "description": "caveman plugin for Capy agents",
+  "scripts": {
+    "test": "node test/run.mjs",
+    "dry-run": "node test/dry-run.mjs"
+  }
+}

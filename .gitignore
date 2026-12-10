@@ -1,0 +1,3 @@
+node_modules/
+.capy-managed.json
+test/fixtures/big.log
