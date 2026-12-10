@@ -56,7 +56,7 @@ The hook only rewrites when the compressor actually earned it: the copy must be 
 
 Because a compressed copy is a file on disk with a plausible name, a model can aim a later `edit` or `write` at it. That would either fail or clobber the raw file with compressed text, so a second hook maps any path under `~/.capy/work/caveman/` back to the raw file it came from, and returns a note. `apply_patch` cannot be remapped safely (paths live inside the patch text), so it gets the raw paths in a note instead.
 
-Measured on that file: 12,245 → 4,624 tokens, 62% saved on one read, and the note plus the shrunk content cost about 60 tokens.
+Measured on that file: 12,245 → 4,624 tokens for the copy, plus a 135-token note, so 7,486 tokens net less on one whole-file read (61%). The on-against-off runs below show what that trades away when a task needs exact line numbers.
 
 ## What works where
 
@@ -123,6 +123,22 @@ What these numbers mean, plainly:
 - Shrinking pays where output is repetitive: test and build logs, lock files, container logs. The 22.45% case above is the realistic ceiling for a plain log without a query.
 - In dollars this is fractions of a cent. On Capy, most input is a cache read (about $0.006/M on flash), so a plugin that trims input tokens cannot be a meaningful cost lever at these savings. The bigger levers stay outside this plugin: fewer turns, less output (output is 4× the input price), and not reading a 200k-token diff in the first place.
 - The seam that would change this is caveman's query-driven `trim2` selection, which needs a query per block. Caveman 5.1.0 exposes no query flag on `caveman tools shrink` or `caveman-engine compress`, and Capy hooks cannot see the prompt in `beforeTool`, so this plugin does not attempt it.
+
+## Measured on Capy credits: on against off
+
+Two cheap Capy API models, the same fixed read-only task, one cloud machine per run: answer five questions about the caveman source with exact values and file:line citations, which forces full reads of a 38 KB Go file and raw checks for line numbers. Compression was ON through the plugin's own hooks (dispatched by `test/hook-call.mjs` and a `cb`/`cr` wrapper, because a plain subagent cannot load a Capy plugin) and OFF with the raw tools. Both ON and OFF runs include their own one-off setup except the deepseek ON run marked preinstalled.
+
+| run | model | compression | turns | total tokens | uncached | cache read | output | charged |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| OFF | deepseek-v4.1-flash | off | 19 | 478,485 | 34,196 | 438,774 | 5,515 | $0.02 |
+| ON preinstalled | deepseek-v4.1-flash | on | 19 | 561,873 | 45,861 | 506,938 | 9,074 | $0.03 |
+| OFF repeat | deepseek-v4.1-flash | off | 36 | 990,452 | 45,056 | 934,688 | 10,708 | $0.03 |
+| OFF | glm-5.3-flash | off | 9 | 183,248 | 24,102 | 155,948 | 3,198 | $0.01 |
+| ON | glm-5.3-flash | on | 22 | 532,892 | 34,057 | 491,072 | 7,763 | $0.02 |
+
+Quality, graded against the source by hand: both ON runs answered all five questions exactly (18 top-level exported identifiers, 13 `TypeXxx` constants, the footer template and its three values, `8 << 20` and `8 << 10`, `slices` and `go 1.26.11`). The deepseek OFF run got every name right but miscounted the total as 17; the glm OFF run missed five of the eight exported constants and cited the wrong line for the `slices` import.
+
+What that means, plainly: on a task that needs exact line numbers, compression did not save money. It cost more, because the compressed copy renumbers lines, so a model that must cite them goes back to the raw file anyway, and the helper turns themselves add tokens. Run-to-run variance on the same task and model was larger than the effect: two OFF runs of deepseek differed by 2× (478k against 990k tokens). The honest reading is that read-shrink buys answer quality on a cheap model (glm went from partial to exact) and does not reduce cost on citation-heavy work. Where it does pay is a read whose bodies nobody needs: the 38 KB file above, whole, as a map, is 12,245 → 4,624 tokens with a 135-token note, 7,486 net tokens saved on that read.
 
 ## What it cannot do inside Capy
 
