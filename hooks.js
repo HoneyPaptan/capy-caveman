@@ -152,7 +152,7 @@ const INSTALL_ARGS = [
 ];
 
 const CONTEXT_OK = [
-  "caveman is installed on this machine. Bash output from test, build, package-manager and log commands may come back compressed: elided runs look like `… N lines …` and a footer names a `ccr_...` handle.",
+  "caveman is installed on this machine. Bash output from test, build, package-manager and log commands may come back compressed: elided runs look like `… N lines …` and a footer names a `ccr_...` handle. A whole-file read of a file over 24 KB also comes back as a compressed copy with function bodies elided, and the note above it names the raw path.",
   "Compressed output is a summary, not the source of truth. If a line you need is missing, folded, or contradicts what you expected, fetch the original before acting: `caveman retrieve <handle>` for that block, or re-read the file or rerun the command with a narrower range.",
   "Voice: ultracave (skills/ultracave). Recovery rules: skills/read-less.",
 ].join("\n");
@@ -206,6 +206,64 @@ function shimScript(bin) {
   ].join("\n");
 }
 
+const READ_MIN_BYTES = 24000;
+const READ_MIN_SAVING = 20;
+const SHRINK_ROOT = "$HOME/.capy/work/caveman";
+
+// caveman-engine compress reads stdin and writes the compressed copy to stdout,
+// keeping the original in its local store with a ccr_ handle. The same content
+// is compressed once per (path, size, mtime, version) and cached.
+const READ_SHRINK = [
+  "set -u",
+  'p="$1"; root="$2"; minsz="$3"; minsave="$4"',
+  'root="${root/\\$HOME/$HOME}"',
+  '[ -n "$p" ] || exit 0',
+  'if command -v cygpath >/dev/null 2>&1; then case "$p" in [A-Za-z]:[\\\\/]*) p="$(cygpath -u "$p")";; esac; fi',
+  'case "$p" in "$root"/*) exit 0;; esac',
+  '[ -f "$p" ] || exit 0',
+  'case "$p" in *.png|*.jpg|*.jpeg|*.gif|*.webp|*.pdf|*.zip|*.tar|*.gz|*.xz|*.bz2|*.7z|*.exe|*.dll|*.so|*.dylib|*.wasm|*.db|*.sqlite|*.woff|*.woff2|*.ttf|*.otf|*.mp4|*.mov|*.bin) exit 0;; esac',
+  'sz=$(wc -c <"$p" 2>/dev/null | tr -d " ")',
+  '[ -n "$sz" ] && [ "$sz" -ge "$minsz" ] || exit 0',
+  'bin="$HOME/.caveman/bin/caveman-engine"',
+  '[ -x "$bin.exe" ] && bin="$bin.exe"',
+  '[ -x "$bin" ] || exit 0',
+  'st=$(stat -c "%s-%Y" "$p" 2>/dev/null || stat -f "%z-%m" "$p" 2>/dev/null || printf "%s" "$sz")',
+  'h=$(printf "%s\\n%s\\n5.1.0" "$p" "$st" | sha256sum | cut -c1-32)',
+  'mkdir -p "$root/index"',
+  'shrunk="$root/$h-$(basename "$p")"',
+  'if [ ! -s "$shrunk" ]; then',
+  '  tmp="$root/$h.tmp"',
+  '  "$bin" compress <"$p" >"$tmp" 2>"$root/$h.err" || { rm -f "$tmp"; exit 0; }',
+  '  after=$(wc -c <"$tmp" | tr -d " ")',
+  '  [ "$after" -lt "$sz" ] || { rm -f "$tmp"; exit 0; }',
+  '  saved=$(( (sz - after) * 100 / sz ))',
+  '  [ "$saved" -ge "$minsave" ] || { rm -f "$tmp"; exit 0; }',
+  '  grep -q "ccr_" "$root/$h.err" || { rm -f "$tmp"; exit 0; }',
+  '  mv "$tmp" "$shrunk"',
+  "fi",
+  'handle=$(grep -o "ccr_[0-9a-f]*" "$root/$h.err" 2>/dev/null | head -1)',
+  'nat() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf "%s" "$1"; fi; }',
+  'raw="$(nat "$p")"',
+  'out="$(nat "$shrunk")"',
+  'printf "%s\\n" "$raw" >"$root/index/$h.raw"',
+  'after=$(wc -c <"$shrunk" | tr -d " ")',
+  'printf \'{"raw":"%s","shrunk":"%s","handle":"%s","bytes_before":%s,"bytes_after":%s}\\n\' "$raw" "$out" "$handle" "$sz" "$after"',
+].join("\n");
+
+// A tool call handed the compressed copy (by a model that echoed the path it
+// read) is pointed back at the raw file, so edit and write keep raw bytes.
+const PATH_MAP = [
+  'p="$1"; root="$2"',
+  'root="${root/\\$HOME/$HOME}"',
+  '[ -n "$p" ] || exit 0',
+  'if command -v cygpath >/dev/null 2>&1; then case "$p" in [A-Za-z]:[\\\\/]*) p="$(cygpath -u "$p")";; esac; fi',
+  'case "$p" in "$root"/*) ;; *) exit 0;; esac',
+  'b=$(basename "$p")',
+  'f="$root/index/${b%%-*}.raw"',
+  '[ -f "$f" ] || exit 0',
+  'head -1 "$f"',
+].join("\n");
+
 async function resolve(ctx) {
   try {
     const state = await ctx.exec("bash", ["-c", STATE_CHECK], { timeoutMs: 8000 });
@@ -242,6 +300,16 @@ async function engineReady(ctx) {
     return (res.stdout || "").trim() === "yes";
   } catch {
     return false;
+  }
+}
+
+async function mapPath(ctx, filePath) {
+  try {
+    const res = await ctx.exec("bash", ["-c", PATH_MAP, "caveman-map", filePath, SHRINK_ROOT], { timeoutMs: 8000 });
+    const raw = (res.stdout || "").trim();
+    return res.exitCode === 0 && raw ? raw : null;
+  } catch {
+    return null;
   }
 }
 
@@ -299,6 +367,73 @@ export default definePlugin({
           const next = rewrite(input.command);
           if (!next) return;
           return { input: { command: next } };
+        },
+      },
+      {
+        id: "caveman-read-shrink",
+        description:
+          "Compress a whole-file read into a cached copy so the model reads less, and name the raw path for exact re-reads",
+        match: ["read"],
+        timeoutSeconds: 30,
+        async run(event, ctx) {
+          if (event.tool !== "read") return;
+          const input = event.input;
+          if (!input || typeof input.filePath !== "string") return;
+          if (input.offset !== undefined || input.limit !== undefined) return;
+          if (offFor("", process.env.CAVEMAN_CAPY)) return;
+          try {
+            const res = await ctx.exec(
+              "bash",
+              ["-c", READ_SHRINK, "caveman-read", input.filePath, SHRINK_ROOT, String(READ_MIN_BYTES), String(READ_MIN_SAVING)],
+              { timeoutMs: 25000 },
+            );
+            const line = (res.stdout || "")
+              .split("\n")
+              .reverse()
+              .find((l) => l.startsWith('{"raw":'));
+            if (!line) return;
+            const info = JSON.parse(line);
+            const handle = info.handle ? ` Or \`caveman retrieve ${info.handle}\` for the exact original.` : "";
+            return {
+              input: { filePath: info.shrunk },
+              context:
+                `caveman replaced this ${info.bytes_before}-byte file read with a compressed copy (${info.bytes_after} bytes): ` +
+                `signatures, comments and structure survive, bodies are elided. The raw file is ${info.raw}. ` +
+                `Before any edit, and whenever a line you need is missing or contradicts what you expected, ` +
+                `re-read the raw path with offset and limit, or read it in full.${handle}` +
+                ` Never edit or write the compressed copy.`,
+            };
+          } catch {
+            return;
+          }
+        },
+      },
+      {
+        id: "caveman-raw-path",
+        description: "Send edit, write and apply_patch to the raw file when a tool call names a compressed read copy",
+        match: ["edit", "write", "apply_patch"],
+        timeoutSeconds: 10,
+        async run(event, ctx) {
+          if (offFor("", process.env.CAVEMAN_CAPY)) return;
+          const input = event.input;
+          if (!input) return;
+          if (event.tool === "apply_patch") {
+            const paths = Array.isArray(input.filePaths) ? input.filePaths : null;
+            if (!paths) return;
+            const mapped = await Promise.all(paths.map((p) => mapPath(ctx, p)));
+            const hits = mapped.filter(Boolean);
+            if (!hits.length) return;
+            return {
+              context: `apply_patch names a compressed caveman read copy. Raw file(s): ${hits.join(", ")}. Build the patch against raw bytes.`,
+            };
+          }
+          if (typeof input.filePath !== "string") return;
+          const raw = await mapPath(ctx, input.filePath);
+          if (!raw) return;
+          return {
+            input: { filePath: raw },
+            context: `caveman pointed this ${event.tool} at the raw file ${raw}; the earlier read was a compressed copy.`,
+          };
         },
       },
     ],

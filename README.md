@@ -4,14 +4,16 @@ Bring [caveman](https://github.com/JuliusBrussee/caveman) (v5.1.0) to every Capy
 
 Capy routes model calls through its own servers, so caveman's proxy (the "Read less" request rewriter, prompt-cache repairs, and routing) cannot sit in that path. This plugin uses the hooks Capy does offer instead, and it does not pretend otherwise.
 
+Nothing here is model-specific. The hooks rewrite tool input before any model reads it, so the savings and the recovery rules apply to every model in Capy's picker; the price tables below use cheap Capy-credit models as the worked example. No provider API key is involved: caveman runs locally, and the only credentials in play are Capy's own.
+
 ## What it contains
 
 | Path | Role |
 | --- | --- |
-| `hooks.js` | A `sessionStart` hook that installs the pinned caveman CLI and its Go engine when they are missing, writes the `capy-shrink` shim as soon as the CLI answers, and injects the voice and recovery rules; plus a `beforeTool` hook on `bash` that rewrites large-output commands to run through that shim. |
+| `hooks.js` | A `sessionStart` hook that installs the pinned caveman CLI and its Go engine when they are missing, writes the `capy-shrink` shim as soon as the CLI answers, and injects the voice and recovery rules; `beforeTool` hooks on `bash` (run large-output commands through that shim), on `read` (compress a whole-file read into a cached copy), and on `edit`/`write`/`apply_patch` (send a write aimed at a compressed copy back to the raw file). |
 | `skills/ultracave/SKILL.md` | The ultracave voice, always on. |
 | `skills/read-less/SKILL.md` | The fallback rule: compressed output is a summary, not the source of truth. |
-| `test/` | A local harness that stands in for `capy-plugin check` and `capy-plugin dry-run`, the rewrite cases, and the measurement script. |
+| `test/` | A local harness that stands in for `capy-plugin check` and `capy-plugin dry-run`: rewrite cases, live read-shrink checks, and the measurement script. |
 
 ## How the rewrite works
 
@@ -24,10 +26,10 @@ npm test
 with
 
 ```bash
-if [ -x "$HOME/.caveman/capy-shrink" ]; then "$HOME/.caveman/capy-shrink" bash -c 'npm test' 2>/dev/null; else bash -c 'npm test'; fi
+if [ -x "$HOME/.caveman/capy-shrink" ]; then "$HOME/.caveman/capy-shrink" bash -c 'npm test'; else bash -c 'npm test'; fi
 ```
 
-`capy-shrink` is a two-line shell shim that `sessionStart` writes only when the caveman CLI and its Go engine are both present, and it execs `<cli> tools shrink -- "$@"`. So the rewrite costs one file test, and a machine without a working caveman runs the original command. The nested `bash -c` keeps the original shell semantics for the command itself. `caveman tools shrink` stores the exact original bytes in the local CCR store and prints the compressed text, a footer and a `ccr_...` handle. The wrapped command's exit code is the tool's exit code, and its stderr is folded into the compressed text.
+`capy-shrink` is a small shell shim that `sessionStart` writes as soon as the caveman CLI answers; it runs `<cli> tools shrink -- "$@"` with stdout redirected to a temp file, `cat`s that file, filters caveman's own JSON stderr lines and removes the temp file. The file hop is not decoration: caveman 5.1.0 drops the tail of its output when stdout is a pipe, which is how Capy captures bash. So the rewrite costs one file test, and a machine without a working caveman runs the original command. The nested `bash -c` keeps the original shell semantics for the command itself. `caveman tools shrink` stores the exact original bytes in the local CCR store and prints the compressed text, a footer and a `ccr_...` handle. The wrapped command's exit code is the tool's exit code. caveman folds the command's stderr into its own stdout, so stderr text still reaches the model, as ordinary output rather than on the stderr stream.
 
 Wrapped families, kept because measured shrinking pays for the wrapper text:
 
@@ -37,6 +39,24 @@ Wrapped families, kept because measured shrinking pays for the wrapper text:
 - file dumps: `cat`
 
 Never wrapped: anything with a pipe, redirect, background operator, command substitution, heredoc or newline; interactive forms (`--watch`, `-it`, `--follow`, `dev`, `serve`, `start`, REPLs); `git log|diff|show`, `grep`, `find`, `ls -R`, `gh` reads (measured at 0% savings, so the wrapper text would be a net loss); and anything outside the families above. Commands already wrapped, or already running caveman, are left alone.
+
+## Read less on the read tool
+
+A `read` of a whole file over 24 KB with no `offset` and no `limit` is compressed before the model sees it. The hook pipes the file through `caveman-engine compress`, caches the result under `~/.capy/work/caveman/` keyed by path, size, mtime and caveman version, rewrites the tool call to that cached copy, and returns a note naming the raw path and the block's `ccr_...` handle.
+
+What a compressed copy keeps and loses, from `engine/trim2/trim.go` (38,534 bytes, 12,245 tokens):
+
+```go
+func marker(n int) string { /* caveman: body elided */ }
+```
+
+Package comments, imports, type and function signatures and top-of-file prose survive; function bodies are replaced by that marker. It is a map of a file, not the file.
+
+The hook only rewrites when the compressor actually earned it: the copy must be at least 20% smaller in bytes and caveman must have stored a recovery handle, otherwise the read goes through untouched. `offset`/`limit` reads, reads under 24 KB, binary and archive extensions, and reads of a cached copy itself are never rewritten. A second read of the same unchanged file reuses the cached copy.
+
+Because a compressed copy is a file on disk with a plausible name, a model can aim a later `edit` or `write` at it. That would either fail or clobber the raw file with compressed text, so a second hook maps any path under `~/.capy/work/caveman/` back to the raw file it came from, and returns a note. `apply_patch` cannot be remapped safely (paths live inside the patch text), so it gets the raw paths in a note instead.
+
+Measured on that file: 12,245 → 4,624 tokens, 62% saved on one read, and the note plus the shrunk content cost about 60 tokens.
 
 ## What works where
 
@@ -65,8 +85,8 @@ On Windows the install prefix uses `%USERPROFILE%` because npm does not accept a
 ## Off switch
 
 - One command: `CAVEMAN_CAPY=off npm test` runs untouched.
-- Whole session or machine: set the environment variable `CAVEMAN_CAPY=off` (any of `off`, `0`, `false`, `no`, `disable`).
-- Nothing else changes the tool call: the hook returns no rewrite when the switch is off.
+- Whole session or machine: set the environment variable `CAVEMAN_CAPY=off` (any of `off`, `0`, `false`, `no`, `disable`). That covers bash, read, edit, write and apply_patch: with the switch off, no tool input is rewritten.
+- Nothing else changes the tool call: the hooks return no rewrite when the switch is off.
 
 ## Measurements
 
@@ -118,6 +138,7 @@ What these numbers mean, plainly:
 ```bash
 node test/run.mjs          # rewrite cases + live shrink and retrieve checks
 node test/run.mjs --cases  # rewrite cases only
+node test/read.mjs         # live read-shrink, raw-path and off-switch checks
 node test/measure.mjs --dir ~/.capy/work/caveman-src
 node test/dry-run.mjs --event beforeTool --payload '{"tool":"bash","input":{"command":"npm test"}}' --machine-kind device
 ```

@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "caveman",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "caveman for Capy agents: shrink large bash output before the model reads it, keep the full text recoverable, and keep replies in ultracave voice.",
   "extensions": {
     "ai.capy": {

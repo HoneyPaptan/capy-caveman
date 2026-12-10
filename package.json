@@ -5,6 +5,7 @@
   "description": "caveman plugin for Capy agents",
   "scripts": {
     "test": "node test/run.mjs",
+    "read": "node test/read.mjs",
     "dry-run": "node test/dry-run.mjs"
   }
 }
