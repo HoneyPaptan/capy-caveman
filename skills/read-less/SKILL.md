@@ -5,7 +5,7 @@ description: Read compressed bash output safely. caveman shrinks large tool outp
 
 # read less, verify more
 
-When this plugin is enabled, two things arrive compressed.
+When a session has caveman's shrink hooks running (caveman's own agent hooks, or this plugin's `hooks.js` once Capy's plugin importer accepts a manifest that declares hooks), two things arrive compressed.
 
 **Bash output.** Large output from test, build, package-manager and log commands:
 

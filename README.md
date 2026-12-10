@@ -1,5 +1,7 @@
 # caveman for Capy
 
+> **Status: skills only, 0.4.1.** Capy's GitHub importer rejects a manifest that declares agent hooks: `extensions["ai.capy"]: Expected no excess property at ["hooks"]`, whatever `hooks` contains. Until that changes, `plugin.json` declares no hooks, so an install from this repository adds the two skills and nothing else. `hooks.js` stays in the repository, tested and documented, for the import path that accepts it. Everything below about shrinking describes the hooks, marked where they are not live.
+
 Bring [caveman](https://github.com/JuliusBrussee/caveman) (v5.1.0) to every Capy agent, on any model, on cloud machines and on paired devices: large bash output is compressed before the model reads it, the full text stays byte-exact recoverable, and replies follow the ultracave voice.
 
 Capy routes model calls through its own servers, so caveman's proxy (the "Read less" request rewriter, prompt-cache repairs, and routing) cannot sit in that path. This plugin uses the hooks Capy does offer instead, and it does not pretend otherwise.
@@ -10,10 +12,11 @@ Nothing here is model-specific. The hooks rewrite tool input before any model re
 
 | Path | Role |
 | --- | --- |
-| `hooks.js` | A `sessionStart` hook that installs the pinned caveman CLI and its Go engine when they are missing, writes the `capy-shrink` shim as soon as the CLI answers, and injects the voice and recovery rules; `beforeTool` hooks on `bash` (run large-output commands through that shim), on `read` (compress a whole-file read into a cached copy), and on `edit`/`write`/`apply_patch` (send a write aimed at a compressed copy back to the raw file). |
+| `plugin.json` | Manifest: name, version, description, and `extensions["ai.capy"].displayName`. It carries no `hooks` key because the importer rejects one today. |
+| `hooks.js` | Not loaded by an install from this repository yet; it is the hook bundle for when it can be. A `sessionStart` hook that installs the pinned caveman CLI and its Go engine when they are missing, writes the `capy-shrink` shim as soon as the CLI answers, and injects the voice and recovery rules; `beforeTool` hooks on `bash` (run large-output commands through that shim), on `read` (compress a whole-file read into a cached copy), and on `edit`/`write`/`apply_patch` (send a write aimed at a compressed copy back to the raw file). |
 | `skills/ultracave/SKILL.md` | The ultracave voice, always on. |
 | `skills/read-less/SKILL.md` | The fallback rule: compressed output is a summary, not the source of truth. |
-| `test/` | A local harness that stands in for `capy-plugin check` and `capy-plugin dry-run`: rewrite cases, live read-shrink checks, and the measurement script. |
+| `test/` | A local harness that stands in for `capy-plugin check` and `capy-plugin dry-run`: manifest and skills checks, rewrite cases, live read-shrink checks, and the measurement script. |
 
 ## How the rewrite works
 
@@ -60,6 +63,8 @@ Measured on that file: 12,245 → 4,624 tokens for the copy, plus a 135-token no
 
 ## What works where
 
+Everything in the table below needs the hooks, which the current install path does not deliver; only the two skills load today.
+
 | Capability | Cloud machine | Paired device |
 | --- | --- | --- |
 | `sessionStart` install and context | yes, runs automatically | yes, after the device owner approves the hook bundle |
@@ -74,8 +79,8 @@ The MCP server is deliberately not included. Capy runs STDIO MCP servers on clou
 ## Install
 
 1. Add the plugin from its repository: Settings → MCP & plugins → **From GitHub repository**, `https://github.com/HoneyPaptan/capy-caveman`, or open `https://capy.ai/settings/mcp?github=https://github.com/HoneyPaptan/capy-caveman`.
-2. Choose **Access** and **Project**, then add it.
-3. On a paired device, approve the plugin's hook bundle in **Settings → Devices → Plugin hooks**. Approval is pinned to the digest of the compiled bundle, so a plugin update pauses on that device until it is re-approved.
+2. Choose **Access** and **Project**, then add it. What lands is the two skills: the ultracave voice, and the read-less recovery rule.
+3. When a version that declares hooks does import, a paired device will ask the device owner to approve the hook bundle in **Settings → Devices → Plugin hooks**, pinned to the digest of the compiled bundle.
 
 Nothing is enabled organization-wide by this repository; adding it is a per-organization decision.
 
@@ -84,6 +89,8 @@ The plugin finds caveman through `PATH` first and then `$HOME/.caveman/cli/node_
 On Windows the install prefix uses `%USERPROFILE%` because npm does not accept an MSYS path; if caveman is already installed there (the usual case), nothing is installed.
 
 ## Off switch
+
+The switch belongs to the hooks, which the current install path does not deliver. It applies the moment a hook-bearing version imports.
 
 - One command: `CAVEMAN_CAPY=off npm test` runs untouched.
 - Whole session or machine: set the environment variable `CAVEMAN_CAPY=off` (any of `off`, `0`, `false`, `no`, `disable`). That covers bash, read, edit, write and apply_patch: with the switch off, no tool input is rewritten.
@@ -151,6 +158,8 @@ What that means, plainly: on a task that needs exact line numbers, compression d
 - If caveman fails after the shell found it, the wrapped command's output can be lost. The hook cannot tell a caveman failure from a command failure without changing exit-code semantics, so the trade is documented here rather than hidden. caveman's own JSON stderr lines are filtered out of the transcript by the shim, and `sessionStart`'s probe is what reports whether the engine is there.
 
 ## Develop
+
+The manifest check is the only one that needs nothing installed: `node test/manifest.mjs` validates `plugin.json` and `skills/` against the Agent Plugins 1.0.0 manifest rules and Capy's skill folder conventions.
 
 ```bash
 node test/run.mjs          # rewrite cases + live shrink and retrieve checks
